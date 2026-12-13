@@ -38,6 +38,7 @@ import {
   hasInstagramCredentials,
   type InstagramContext,
 } from "@/lib/instagram/provider";
+import { resolveRecipientName } from "@/lib/instagram/recipient-name";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
 import { reserveDMSlot, releaseDMSlot } from "@/lib/utils/rate-limiter";
 import {
@@ -981,13 +982,6 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
       return;
   }
 
-  // Personalize {username} from the opening DM log for this user, if present.
-  const openingLog = await prisma.dmLog.findFirst({
-    where: { automationId: automation.id, commenterId: userId },
-    select: { commenterName: true },
-  });
-  const commenterName = openingLog?.commenterName ?? null;
-
   let accessToken: InstagramContext;
   try {
     accessToken = await createInstagramContext(
@@ -997,6 +991,14 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   } catch {
     return;
   }
+
+  const commenterName = await resolveRecipientName({
+    workspaceId: automation.workspaceId,
+    instagramAccountId: automation.instagramAccountId,
+    recipientId: userId,
+    context: accessToken,
+    allowLiveLookup: !fallback,
+  });
 
   const operationId = createHash("sha256")
     .update(JSON.stringify([
@@ -1206,6 +1208,15 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
       },
       update: { status: "SENT", dmSentAt: new Date(), errorMessage: null },
     });
+    if (commenterName) {
+      await tx.dmLog.updateMany({
+        where: {
+          automationId: automation.id, instagramAccountId: automation.instagramAccountId,
+          commentId: dedupeId, OR: [{ commenterName: null }, { commenterName: "" }],
+        },
+        data: { commenterName },
+      });
+    }
     // Only actual user interactions open the follow-up window.
     if (!fallback) await scheduleFollowUp(automation, {
       userId, commenterName, sourceId: operationId,
@@ -1398,13 +1409,12 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
       continue;
     }
 
-    // Reuse a name captured on an earlier interaction so {username} still
-    // renders — the messages webhook carries only the sender's IGSID.
-    const priorLog = await prisma.dmLog.findFirst({
-      where: { automationId: automation.id, commenterId: senderId },
-      select: { commenterName: true },
+    const commenterName = await resolveRecipientName({
+      workspaceId: automation.workspaceId,
+      instagramAccountId: automation.instagramAccountId,
+      recipientId: senderId,
+      context: accessToken,
     });
-    const commenterName = priorLog?.commenterName ?? null;
 
     // Follow gate: anyone not confirmed as a follower gets the prompt instead of
     // the link, with the same `followcheck:` button that re-verifies on tap.
@@ -1523,6 +1533,7 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
           dmSentAt: new Date(),
           errorMessage: null,
           dmDeliveryUnconfirmed: false,
+          ...(commenterName ? { commenterName } : {}),
         },
       });
       if (!sendFollowPrompt) await scheduleFollowUp(automation, {

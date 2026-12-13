@@ -285,6 +285,27 @@ export async function getUserFollowStatus(
 }
 
 /**
+ * Read the handle for an Instagram-scoped recipient ID. Personalization is
+ * optional, so a denied, unavailable or slow response falls back to no name.
+ */
+export async function getUserUsername(accessToken: string, recipientId: string): Promise<string | null> {
+  const url = new URL(`${instagramGraphBase()}/${encodeURIComponent(recipientId)}`);
+  url.searchParams.set("fields", "username");
+
+  try {
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(3_000),
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return typeof data?.username === "string" ? data.username.trim() || null : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * A tappable web_url button in a DM button template. Instagram's button
  * template supports up to 3 buttons; titles are capped at 20 chars by Meta.
  */

@@ -6,6 +6,7 @@ const {
   mockSendPrivateReplyWithLinkButton,
   mockSendPrivateReplyWithButton,
   mockGetUserFollowStatus,
+  mockGetUserUsername,
   mockSendDirectMessageWithButton,
   mockSendDirectMessage,
   mockSendDirectMessageWithLinkButton,
@@ -46,6 +47,7 @@ const {
   mockSendPrivateReplyWithLinkButton: vi.fn(),
   mockSendPrivateReplyWithButton: vi.fn(),
   mockGetUserFollowStatus: vi.fn(),
+  mockGetUserUsername: vi.fn(),
   mockSendDirectMessageWithButton: vi.fn(),
   mockSendDirectMessage: vi.fn(),
   mockSendDirectMessageWithLinkButton: vi.fn(),
@@ -67,6 +69,7 @@ vi.mock("@/lib/meta/client", () => ({
   sendPrivateReplyWithLinkButton: mockSendPrivateReplyWithLinkButton,
   sendPrivateReplyWithButton: mockSendPrivateReplyWithButton,
   getUserFollowStatus: mockGetUserFollowStatus,
+  getUserUsername: mockGetUserUsername,
   sendDirectMessageWithButton: mockSendDirectMessageWithButton,
   sendDirectMessage: mockSendDirectMessage,
   sendDirectMessageWithLinkButton: mockSendDirectMessageWithLinkButton,
@@ -253,6 +256,7 @@ beforeEach(() => {
   });
   mockPrisma.operationalEvent.create.mockResolvedValue({});
   mockDecryptToken.mockReturnValue("decrypted_token");
+  mockGetUserUsername.mockReset().mockResolvedValue(null);
   mockMatchKeywords.mockReset().mockImplementation((_text: string, keywords: string[]) => ({ matched: keywords.length > 0, matchedKeyword: keywords.length ? "LINK" : null }));
   mockReserveWorkspaceDMSend.mockResolvedValue({
     allowed: true,
@@ -1021,6 +1025,33 @@ describe("DM Worker — DM keyword trigger", () => {
     mockPrisma.automation.findMany.mockResolvedValue([dmTriggerAutomation]);
   });
 
+  it("looks up the first inbound DM sender and renders and stores the handle", async () => {
+    mockPrisma.dmLog.findFirst.mockResolvedValue(null);
+    mockGetUserUsername.mockResolvedValue("first_dm_sender");
+
+    await getProcessor()(createMockMessageJob());
+
+    expect(mockGetUserUsername).toHaveBeenCalledWith("decrypted_token", "commenter_999");
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token", "ig_456", "commenter_999",
+      "Hey first_dm_sender! Here is the link: https://example.com",
+    );
+    expect(mockPrisma.dmLog.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({ commenterName: "first_dm_sender", status: "SENT" }),
+    }));
+  });
+
+  it("keeps the existing rendering fallback when Meta has no handle", async () => {
+    mockPrisma.dmLog.findFirst.mockResolvedValue(null);
+
+    await getProcessor()(createMockMessageJob());
+
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token", "ig_456", "commenter_999",
+      "Hey there! Here is the link: https://example.com",
+    );
+  });
+
   it("releases quota when persisting the pre-send log fails", async () => {
     mockPrisma.dmLog.upsert.mockRejectedValueOnce(new Error("Pre-send database failure"));
     await expect(getProcessor()(createMockMessageJob())).rejects.toThrow("Pre-send database failure");
@@ -1290,6 +1321,59 @@ it('keeps an unconfirmed public reply untouched after the DM was delivered', asy
   mockPrisma.dmLog.findUnique.mockResolvedValue({ status: 'SENT', publicReplyDeliveryUnconfirmed: true, publicReplySentAt: null });
   await getProcessor()(createMockJob());
   expect(mockPrisma.dmLog.update).not.toHaveBeenCalled();
+});
+
+describe("postback recipient name", () => {
+  beforeEach(() => {
+    mockPrisma.automation.findFirst.mockResolvedValue(mockAutomation);
+  });
+
+  it("reuses a saved name from the same workspace and account", async () => {
+    await getProcessor()(createMockPostbackJob());
+
+    expect(mockPrisma.dmLog.findFirst).toHaveBeenCalledWith({
+      where: {
+        workspaceId: "workspace_123", instagramAccountId: "ig_account_row_1",
+        commenterId: "commenter_999", commenterName: { not: "" },
+      },
+      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+      select: { commenterName: true },
+    });
+    expect(mockGetUserUsername).not.toHaveBeenCalled();
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token", "ig_456", "commenter_999",
+      "Hey commenter_user! Here is the link: https://example.com",
+    );
+  });
+
+  it("looks up a handle on a real button tap and backfills a nameless log for that account", async () => {
+    mockPrisma.dmLog.findFirst.mockResolvedValue(null);
+    mockGetUserUsername.mockResolvedValue("first_button_tap");
+
+    await getProcessor()(createMockPostbackJob());
+
+    expect(mockGetUserUsername).toHaveBeenCalledWith("decrypted_token", "commenter_999");
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token", "ig_456", "commenter_999",
+      "Hey first_button_tap! Here is the link: https://example.com",
+    );
+    expect(mockPrisma.dmLog.updateMany).toHaveBeenCalledWith({
+      where: {
+        automationId: "auto_789", instagramAccountId: "ig_account_row_1",
+        commentId: "reveal:commenter_999", OR: [{ commenterName: null }, { commenterName: "" }],
+      },
+      data: { commenterName: "first_button_tap" },
+    });
+  });
+
+  it("keeps read-receipt fallback cache-only", async () => {
+    mockPrisma.dmLog.findFirst.mockResolvedValue(null);
+    await getProcessor()(createMockPostbackJob({
+      instagramAccountId: "ig_456", userId: "commenter_999", payload: "reveal:auto_789", fallback: true,
+    }));
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+    expect(mockGetUserUsername).not.toHaveBeenCalled();
+  });
 });
 
 describe("durable Zernio postback delivery", () => {
