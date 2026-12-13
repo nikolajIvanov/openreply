@@ -14,7 +14,10 @@ const envelopeSchema = z.object({
   }).optional(),
   message: z.object({
     platformMessageId: z.string().min(1), direction: z.enum(['incoming', 'outgoing']),
-    text: z.string().nullable(), sender: z.object({ id: z.string().min(1) }),
+    text: z.string().nullish(),
+    attachments: z.array(z.object({ type: z.string().optional() })).nullish().catch(undefined),
+    sentAt: z.string().nullish().catch(undefined),
+    sender: z.object({ id: z.string().min(1) }),
   }).optional(),
   conversation: z.object({ participantId: z.string().nullish() }).optional(),
   metadata: z.object({ postbackPayload: z.string().optional(), postbackTitle: z.string().optional() }).optional(),
@@ -40,9 +43,13 @@ export function normalizeZernioEvent({ payload, account }: {
     entry.changes = [{ field: 'comments', value: { id: comment.id, text: comment.text, from: comment.author, media: { id: comment.platformPostId } } }];
   } else if (event === 'message.received' && message?.direction === 'incoming') {
     const sender = { id: message.sender.id };
+    const sentAt = message.sentAt ? Date.parse(message.sentAt) : NaN;
+    const timestamp = Number.isFinite(sentAt) ? sentAt : undefined;
     entry.messaging = [metadata?.postbackPayload
-      ? { sender, postback: { mid: message.platformMessageId, payload: metadata.postbackPayload, title: metadata.postbackTitle } }
-      : { sender, message: { mid: message.platformMessageId, text: message.text ?? '' } }];
+      ? { sender, timestamp, postback: { mid: message.platformMessageId, payload: metadata.postbackPayload, title: metadata.postbackTitle } }
+      : { sender, timestamp, message: {
+        mid: message.platformMessageId, text: message.text ?? '', attachments: message.attachments ?? undefined,
+      } }];
   } else if (event === 'message.read' && conversation?.participantId) {
     const watermark = statusAt ? Date.parse(statusAt) : undefined;
     entry.messaging = [{ sender: { id: conversation.participantId }, read: { watermark: watermark !== undefined && Number.isFinite(watermark) ? watermark : undefined } }];

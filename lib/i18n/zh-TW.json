@@ -479,5 +479,22 @@
   "Emojis may count as multiple characters. Display width varies by device; keep labels short.": "表情符號可能算作多個字元。顯示寬度因裝置而異，請使用簡短文字。",
   "This button label is too long. Shorten it before saving; the preview shows the shortened send text.": "此按鈕文字過長。請縮短後再儲存；預覽顯示傳送時縮短的文字。",
   "Button labels must be at most 20 characters including spaces. Shorten the highlighted labels before saving.": "按鈕文字最多 20 個字元（包含空格）。請縮短標示的文字後再儲存。",
-  "Overlong button labels are shortened in this preview, just as when sent. Edit the labels before saving.": "過長的按鈕文字在預覽中會如同傳送時縮短。請先修改文字再儲存。"
+  "Overlong button labels are shortened in this preview, just as when sent. Edit the labels before saving.": "過長的按鈕文字在預覽中會如同傳送時縮短。請先修改文字再儲存。",
+  "Leads": "潛在客戶",
+  "Lead": "潛在客戶",
+  "Window open": "訊息時段開放中",
+  "Replied": "已回覆",
+  "Not replied": "未回覆",
+  "Last reply": "最後回覆",
+  "Messaging window": "訊息時段",
+  "First seen": "首次互動",
+  "Not opened": "未開啟",
+  "Closed": "已關閉",
+  "{hours}h left": "剩 {hours} 小時",
+  "{minutes}m left": "剩 {minutes} 分鐘",
+  "No leads yet. People appear here once a campaign sends them a DM or they message your account.": "尚無潛在客戶。當活動傳送私訊給對方，或對方傳訊息給你的帳號後，就會顯示在這裡。",
+  "No reply yet": "尚未回覆",
+  "Failed to load leads": "無法載入潛在客戶",
+  "No leads match these filters.": "沒有符合此篩選條件的潛在客戶。",
+  "Last follow-up": "最後一次跟進"
 }

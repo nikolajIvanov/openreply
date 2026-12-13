@@ -204,9 +204,8 @@ export function parsePostbackEvents(
  * with `dmTriggerEnabled` whose keywords match the text replies to them.
  *
  * Echoes (messages the account itself sent, including our own autoreplies),
- * deletions, and attachment-only messages with no text are dropped here so
- * the worker never sees them — an echo would otherwise let an autoreply
- * containing its own keyword trigger itself.
+ * and deletions are dropped. Attachments without text count as replies for
+ * lead activity, and webhook processing only queues text for keywords.
  */
 export function parseMessageEvents(
   payload: WebhookPayload
@@ -223,12 +222,13 @@ export function parseMessageEvents(
         continue;
       }
 
-      const text = message.text?.trim();
+      const text = message.text?.trim() ?? "";
       const messageId = message.mid;
       const senderId = messaging.sender?.id;
       const accountId = entry.id ?? messaging.recipient?.id;
 
-      if (!text || !messageId || !senderId || !accountId) continue;
+      const hasAttachment = Array.isArray(message.attachments) && message.attachments.length > 0;
+      if ((!text && !hasAttachment) || !messageId || !senderId || !accountId) continue;
       // Ignore anything the connected account sent to itself.
       if (senderId === accountId) continue;
 

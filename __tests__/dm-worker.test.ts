@@ -58,6 +58,9 @@ const {
   mockReleaseWorkspaceDMReservation: vi.fn(),
 }));
 
+const recordLeadOutbound = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/leads/record", () => ({ recordLeadOutbound }));
+
 vi.mock("@/lib/db/client", () => ({
   prisma: mockPrisma,
 }));
@@ -366,6 +369,10 @@ describe("DM Worker — Full Pipeline", () => {
     expect(mockReserveDMSlot).toHaveBeenCalledWith("ig_456", 0);
     // A successful send keeps its slot; the release path is failure-only.
     expect(mockReleaseDMSlot).not.toHaveBeenCalled();
+    expect(recordLeadOutbound).toHaveBeenCalledWith({
+      workspaceId: "workspace_123", instagramAccountId: "ig_account_row_1",
+      automationId: "auto_789", igsid: "commenter_999", username: "commenter_user",
+    }, expect.any(Date));
     expect(mockDecryptToken).toHaveBeenCalledWith("encrypted_token_abc");
     expect(mockSendPrivateReply).toHaveBeenCalledWith(
       "decrypted_token",

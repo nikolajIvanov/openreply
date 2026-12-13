@@ -775,6 +775,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         sourceId: commentId, stage: useOpeningDm ? "OPENING_DM" : sendFollowPrompt ? "FOLLOW_PROMPT" : "REVEAL",
         status: "SENT", recipientId: commenterId,
         message: useOpeningDm ? automation.openingDmMessage : sendFollowPrompt ? automation.followPromptMessage : automation.dmMessage,
+        lead: { username: commenterName },
       }, (tx) => tx.dmLog.update({
         where: {
           automationId_commentId: {
@@ -908,7 +909,7 @@ async function sendFollowRecheckAck({
         sendDirectMessage({ context, instagramAccountId, userId, message }),
     });
     if (delivered) await recordDeliveryResult(automation, {
-      sourceId: operationId, stage: "FOLLOW_ACK", status: "SENT", recipientId: userId, message,
+      sourceId: operationId, stage: "FOLLOW_ACK", status: "SENT", recipientId: userId, message, lead: {},
     }, async () => undefined);
   } catch (error) {
     await recordDeliveryResult(automation, {
@@ -1117,7 +1118,7 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
             }),
         });
         if (delivered) await recordDeliveryResult(automation, {
-          sourceId: operationId, stage: "FOLLOW_PROMPT", status: "SENT", recipientId: userId, message: promptText,
+          sourceId: operationId, stage: "FOLLOW_PROMPT", status: "SENT", recipientId: userId, message: promptText, lead: { username: commenterName },
         }, async () => undefined);
       } catch (error) {
         await recordDeliveryResult(automation, {
@@ -1184,7 +1185,7 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     // deterministic job id dedupes repeat button taps to one follow-up per user.
     await recordDeliveryResult(automation, {
       sourceId: operationId, stage: "REVEAL", status: "SENT",
-      recipientId: userId, message: automation.dmMessage,
+      recipientId: userId, message: automation.dmMessage, lead: { username: commenterName },
     }, async (tx) => {
     await tx.dmLog.upsert({
       where: {
@@ -1501,7 +1502,7 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
 
       await recordDeliveryResult(automation, {
         sourceId: dedupeId, stage: sendFollowPrompt ? "FOLLOW_PROMPT" : "REVEAL",
-        status: "SENT", recipientId: senderId,
+        status: "SENT", recipientId: senderId, lead: { username: commenterName },
         message: sendFollowPrompt ? automation.followPromptMessage : automation.dmMessage,
       }, async (tx) => {
       await tx.dmLog.upsert({
