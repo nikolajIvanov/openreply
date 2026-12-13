@@ -39,7 +39,14 @@ import {
   type InstagramContext,
 } from "@/lib/instagram/provider";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
-import { reserveDMSlot, releaseDMSlot } from "@/lib/utils/rate-limiter";
+import {
+  commentDmPauseDelayMs,
+  MAX_COMMENT_DM_PAUSE_REQUEUES,
+  recordMetaCommentDmRefusal,
+  releaseDMSlot,
+  reserveDMSlot,
+  resetMetaCommentDmRefusals,
+} from "@/lib/utils/rate-limiter";
 import {
   releaseWorkspaceDMReservation,
   reserveWorkspaceDMSend,
@@ -118,6 +125,10 @@ function formatError(error: unknown): string {
 // the attempt and — worse — overwrites the real error with a misleading one
 // ("invalid for a private reply", because the first attempt already used up the
 // comment's single allowed private reply).
+const META_THREAD_REFUSAL_SUBCODE = 2534001;
+const META_PRIVATE_REPLY_INELIGIBLE_SUBCODE = 2534025;
+const COMMENT_DM_PAUSE_MESSAGE = "Instagram comment DMs paused for this account";
+
 const NON_TEMPLATE_REJECTIONS = [
   /outside of allowed window/i,
   /invalid for a private reply/i,
@@ -134,6 +145,8 @@ function isTemplateRejection(error: unknown): boolean {
   }
   // Falling back is another send: allow it only for a proven template error.
   return error instanceof MetaApiError && error.code === 100 &&
+    error.subcode !== META_THREAD_REFUSAL_SUBCODE &&
+    error.subcode !== META_PRIVATE_REPLY_INELIGIBLE_SUBCODE &&
     /template|button/i.test(error.message) &&
     !NON_TEMPLATE_REJECTIONS.some((pattern) => pattern.test(error.message));
 }
@@ -270,6 +283,22 @@ function connectionScope(data: DmQueueJob) {
   return data.accountConnectionId ? { instagramAccountId: data.accountConnectionId } : {};
 }
 
+async function requeuePausedComment(job: Job<ProcessCommentJob>, delay: number): Promise<void> {
+  const { instagramAccountId, accountConnectionId, commentId } = job.data;
+  const pauseAttempt = (job.data.pauseAttempt ?? 0) + 1;
+  const accountKey = accountConnectionId ?? instagramAccountId;
+  await getDMQueue().add(
+    "process-comment",
+    { ...job.data, pauseAttempt },
+    {
+      delay,
+      jobId: `comment_${accountKey}_${commentId}_pause_${pauseAttempt}`,
+      // A later polling job can pick this comment up during a new pause.
+      removeOnComplete: true,
+    }
+  );
+}
+
 async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
   const {
     instagramAccountId,
@@ -281,6 +310,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     originalMediaId,
   } = job.data;
   const requeueAttempt = job.data.requeueAttempt ?? 0;
+  const pauseAttempt = job.data.pauseAttempt ?? 0;
 
   const automations = await prisma.automation.findMany({
     where: {
@@ -553,9 +583,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       continue;
     }
 
+    const logWhere = { automationId: automation.id, commentId };
     let rateLimit;
     try {
-      rateLimit = await reserveDMSlot(instagramAccountId, requeueAttempt);
+      rateLimit = await reserveDMSlot(instagramAccountId, requeueAttempt, pauseAttempt);
     } catch (error) {
       await releaseWorkspaceDMReservation(
         automation.workspaceId,
@@ -581,6 +612,28 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         automation.workspaceId,
         usage.periodStart
       );
+
+      if (rateLimit.accountPaused) {
+        const updated = await prisma.dmLog.updateMany({
+          where: {
+            ...logWhere,
+            status: { notIn: ["SENT", "SKIPPED_PLAN_LIMIT"] },
+            dmDeliveryUnconfirmed: false,
+            attempts: { lt: MAX_COMMENT_SEND_ATTEMPTS },
+          },
+          data: {
+            status: rateLimit.shouldRequeue ? "PENDING" : "SKIPPED_RATE_LIMIT",
+            matchedKeyword: matchResult.matchedKeyword,
+            errorMessage: rateLimit.shouldRequeue
+              ? `${COMMENT_DM_PAUSE_MESSAGE}; retry scheduled`
+              : `${COMMENT_DM_PAUSE_MESSAGE}; pause retry limit reached`,
+          },
+        });
+        if (rateLimit.shouldRequeue && updated.count === 1) {
+          await requeuePausedComment(job, rateLimit.requeueDelayMs);
+        }
+        continue;
+      }
 
       if (rateLimit.shouldSkip) {
         await prisma.dmLog.update({
@@ -654,11 +707,12 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           : alreadyFollows !== true;
     }
 
+    const stage = useOpeningDm ? "OPENING_DM" : sendFollowPrompt ? "FOLLOW_PROMPT" : "REVEAL";
     let claimed;
     try {
       claimed = await claimCommentDelivery(automation.id, commentId, "dm", {
         workspaceId: automation.workspaceId, instagramAccountId: automation.instagramAccountId,
-        version: automation.version, stage: useOpeningDm ? "OPENING_DM" : sendFollowPrompt ? "FOLLOW_PROMPT" : "REVEAL",
+        version: automation.version, stage,
         recipientId: commenterId, message: useOpeningDm ? automation.openingDmMessage : sendFollowPrompt ? automation.followPromptMessage : automation.dmMessage,
       });
     } catch (error) {
@@ -772,7 +826,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
       delivered = true;
       await recordDeliveryResult(automation, {
-        sourceId: commentId, stage: useOpeningDm ? "OPENING_DM" : sendFollowPrompt ? "FOLLOW_PROMPT" : "REVEAL",
+        sourceId: commentId, stage,
         status: "SENT", recipientId: commenterId,
         message: useOpeningDm ? automation.openingDmMessage : sendFollowPrompt ? automation.followPromptMessage : automation.dmMessage,
       }, (tx) => tx.dmLog.update({
@@ -789,15 +843,59 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           errorMessage: null,
         },
       }));
+      if (accessToken.provider === "META") {
+        await resetMetaCommentDmRefusals(instagramAccountId).catch((redisError) => {
+          console.error("[DM Worker] Could not reset Meta refusal count:", formatError(redisError));
+        });
+      }
     } catch (error) {
       const sendError = classifySendError(error);
+      const refusal = !delivered && accessToken.provider === "META" && (
+        sendError instanceof RateLimitError
+          ? { kind: "throttle" as const }
+          : sendError instanceof MetaApiError && sendError.code === 100 &&
+              sendError.subcode === META_THREAD_REFUSAL_SUBCODE
+            ? { kind: "thread" as const, recipientId: commenterId }
+            : null
+      );
+      const pausedMs = refusal
+        ? await recordMetaCommentDmRefusal(instagramAccountId, refusal).catch((redisError) => {
+            console.error("[DM Worker] Could not pause Meta comment DMs:", formatError(redisError));
+            return 0;
+          })
+        : 0;
+
       // Retain reservations if the provider may have delivered the message.
       if (isConfirmedSendRejection(sendError)) {
         if (rateLimit?.reserved) await releaseDMSlot(instagramAccountId);
         await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
       }
+      if (pausedMs > 0) {
+        const shouldRequeue = pauseAttempt < MAX_COMMENT_DM_PAUSE_REQUEUES;
+        await recordDeliveryResult(automation, {
+          sourceId: commentId,
+          stage,
+          status: shouldRequeue ? "DEFERRED" : "FAILED",
+          recipientId: commenterId,
+          error: formatError(sendError),
+        }, (tx) => tx.dmLog.update({
+          where: { automationId_commentId: logWhere },
+          data: {
+            status: shouldRequeue ? "PENDING" : "SKIPPED_RATE_LIMIT",
+            // Meta explicitly refused delivery. A pause is a wait, not a
+            // consumed attempt. Keep the actual attempt in DeliveryEvent.
+            ...(shouldRequeue ? { attempts: { decrement: 1 } } : {}),
+            dmDeliveryUnconfirmed: false,
+            errorMessage: `${COMMENT_DM_PAUSE_MESSAGE}; ${formatError(sendError)}`,
+          },
+        }));
+        if (shouldRequeue) {
+          await requeuePausedComment(job, commentDmPauseDelayMs(pausedMs));
+        }
+        continue;
+      }
       await recordDeliveryResult(automation, {
-        sourceId: commentId, stage: useOpeningDm ? "OPENING_DM" : sendFollowPrompt ? "FOLLOW_PROMPT" : "REVEAL",
+        sourceId: commentId, stage,
         status: delivered ? "SENT" : isDeliveryUnconfirmed(sendError) ? "UNCONFIRMED" : "FAILED",
         recipientId: commenterId, error: formatError(sendError),
       }, (tx) => tx.dmLog.update({

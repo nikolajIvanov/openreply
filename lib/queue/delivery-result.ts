@@ -7,7 +7,7 @@ import { prisma } from "@/lib/db/client";
 export async function recordDeliveryResult(campaign: {
   id: string; workspaceId: string; instagramAccountId: string; version: number;
 }, input: {
-  sourceId: string; stage: string; status: "SENT" | "FAILED" | "UNCONFIRMED";
+  sourceId: string; stage: string; status: "SENT" | "FAILED" | "UNCONFIRMED" | "DEFERRED";
   recipientId: string; message?: string | null; error?: string | null;
 }, write: (tx: Prisma.TransactionClient) => Promise<unknown>) {
   const operationKey = deliveryOperationKey(campaign.id, input.sourceId, input.stage);

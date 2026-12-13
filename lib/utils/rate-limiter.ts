@@ -20,6 +20,12 @@ const RATE_LIMIT_MAX = 750; // private replies per hour, per Meta's documented c
 const RATE_LIMIT_WINDOW = 3600; // 1 hour in seconds
 const REQUEUE_DELAY_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_REQUEUE_ATTEMPTS = 3;
+export const MAX_COMMENT_DM_PAUSE_REQUEUES = 48;
+const META_THROTTLE_PAUSE_MS = 15 * 60 * 1000;
+const META_ACCOUNT_BLOCK_PAUSE_MS = 30 * 60 * 1000;
+const THREAD_REFUSAL_WINDOW_MS = 10 * 60 * 1000;
+const THREAD_REFUSAL_THRESHOLD = 3;
+const PAUSE_JITTER_MS = 2 * 60 * 1000;
 
 let redis: Redis | null = null;
 
@@ -40,12 +46,18 @@ export interface RateLimitResult {
   requeueDelayMs: number;
   shouldSkip: boolean;
   reserved: boolean;
+  accountPaused?: boolean;
 }
 
 const RESERVE_DM_SLOT_SCRIPT = `
 local current = tonumber(redis.call("GET", KEYS[1]) or "0")
 local max = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
+
+local paused_ms = redis.call("PTTL", KEYS[2])
+if paused_ms >= 0 then
+  return {0, current, 0, math.max(1, paused_ms)}
+end
 
 if current >= max then
   return {0, current, 0}
@@ -59,6 +71,63 @@ end
 return {1, next_count, max - next_count}
 `;
 
+// Keep burst detection and the pause write atomic. Retrying one recipient
+// cannot establish an account-wide block. A successful send resets the burst.
+const RECORD_REFUSAL_SCRIPT = `
+local duration = tonumber(ARGV[1])
+if ARGV[2] ~= "" then
+  local time = redis.call("TIME")
+  local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+  local window = tonumber(ARGV[3])
+  redis.call("ZADD", KEYS[2], now, ARGV[2])
+  redis.call("ZREMRANGEBYSCORE", KEYS[2], "-inf", now - window)
+  redis.call("PEXPIRE", KEYS[2], window)
+  if redis.call("ZCARD", KEYS[2]) < tonumber(ARGV[4]) then
+    return 0
+  end
+end
+local remaining = redis.call("PTTL", KEYS[1])
+if remaining >= duration then
+  return remaining
+end
+redis.call("SET", KEYS[1], "1", "PX", duration)
+return duration
+`;
+
+function pauseKey(accountId: string): string {
+  return `rate:dm:pause:${accountId}`;
+}
+
+function refusalKey(accountId: string): string {
+  return `rate:dm:refused:${accountId}`;
+}
+
+export async function recordMetaCommentDmRefusal(
+  accountId: string,
+  reason: { kind: "throttle" } | { kind: "thread"; recipientId: string }
+): Promise<number> {
+  const threadRefused = reason.kind === "thread";
+  const remaining = await getRedis().eval(
+    RECORD_REFUSAL_SCRIPT,
+    2,
+    pauseKey(accountId),
+    refusalKey(accountId),
+    threadRefused ? META_ACCOUNT_BLOCK_PAUSE_MS : META_THROTTLE_PAUSE_MS,
+    threadRefused ? reason.recipientId : "",
+    THREAD_REFUSAL_WINDOW_MS,
+    THREAD_REFUSAL_THRESHOLD
+  );
+  return toScriptNumber(remaining);
+}
+
+export async function resetMetaCommentDmRefusals(accountId: string): Promise<void> {
+  await getRedis().del(refusalKey(accountId));
+}
+
+export function commentDmPauseDelayMs(remainingMs: number): number {
+  return remainingMs + Math.floor(Math.random() * PAUSE_JITTER_MS);
+}
+
 function toScriptNumber(value: unknown): number {
   if (typeof value === "number") return value;
   if (typeof value === "string") return Number.parseInt(value, 10);
@@ -67,9 +136,11 @@ function toScriptNumber(value: unknown): number {
 
 function blockedResult(
   count: number,
-  requeueAttempt: number
+  requeueAttempt: number,
+  requeueDelayMs = REQUEUE_DELAY_MS,
+  maxRequeueAttempts = MAX_REQUEUE_ATTEMPTS
 ): RateLimitResult {
-  if (requeueAttempt >= MAX_REQUEUE_ATTEMPTS) {
+  if (requeueAttempt >= maxRequeueAttempts) {
     return {
       allowed: false,
       currentCount: count,
@@ -86,7 +157,7 @@ function blockedResult(
     currentCount: count,
     remainingDMs: 0,
     shouldRequeue: true,
-    requeueDelayMs: REQUEUE_DELAY_MS,
+    requeueDelayMs,
     shouldSkip: false,
     reserved: false,
   };
@@ -156,15 +227,17 @@ export async function checkRateLimit(
  */
 export async function reserveDMSlot(
   instagramAccountId: string,
-  requeueAttempt: number = 0
+  requeueAttempt: number = 0,
+  pauseAttempt: number = 0
 ): Promise<RateLimitResult> {
   const client = getRedis();
   const key = `rate:dm:${instagramAccountId}`;
 
   const result = await client.eval(
     RESERVE_DM_SLOT_SCRIPT,
-    1,
+    2,
     key,
+    pauseKey(instagramAccountId),
     RATE_LIMIT_MAX,
     RATE_LIMIT_WINDOW
   );
@@ -173,6 +246,13 @@ export async function reserveDMSlot(
   const count = toScriptNumber(values[1]);
   const remaining = toScriptNumber(values[2]);
 
+  const pausedMs = toScriptNumber(values[3]);
+  if (pausedMs > 0) {
+    return {
+      ...blockedResult(count, pauseAttempt, commentDmPauseDelayMs(pausedMs), MAX_COMMENT_DM_PAUSE_REQUEUES),
+      accountPaused: true,
+    };
+  }
   if (allowedFlag !== 1) {
     return blockedResult(count, requeueAttempt);
   }

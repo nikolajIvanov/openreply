@@ -12,6 +12,8 @@ const {
   mockDecryptToken,
   mockMatchKeywords,
   mockReserveDMSlot,
+  mockRecordMetaCommentDmRefusal,
+  mockResetMetaCommentDmRefusals,
   mockReleaseDMSlot,
   mockQueueAdd,
   mockReserveWorkspaceDMSend,
@@ -52,6 +54,8 @@ const {
   mockDecryptToken: vi.fn(),
   mockMatchKeywords: vi.fn(),
   mockReserveDMSlot: vi.fn(),
+  mockRecordMetaCommentDmRefusal: vi.fn(),
+  mockResetMetaCommentDmRefusals: vi.fn(),
   mockReleaseDMSlot: vi.fn(),
   mockQueueAdd: vi.fn(),
   mockReserveWorkspaceDMSend: vi.fn(),
@@ -73,14 +77,16 @@ vi.mock("@/lib/meta/client", () => ({
   sendCommentReply: vi.fn(),
   MetaApiError: class MetaApiError extends Error {
     code: number;
+    subcode?: number;
     constructor(
       code: number,
-      _subcode: number | undefined,
+      subcode: number | undefined,
       _fbTraceId: string | undefined,
       message: string
     ) {
       super(message);
       this.code = code;
+      this.subcode = subcode;
       this.name = "MetaApiError";
     }
   },
@@ -100,9 +106,12 @@ vi.mock("@/lib/utils/keyword-matcher", () => ({
   matchKeywords: mockMatchKeywords,
 }));
 
-vi.mock("@/lib/utils/rate-limiter", () => ({
+vi.mock("@/lib/utils/rate-limiter", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/utils/rate-limiter")>(),
   reserveDMSlot: mockReserveDMSlot,
   releaseDMSlot: mockReleaseDMSlot,
+  recordMetaCommentDmRefusal: mockRecordMetaCommentDmRefusal,
+  resetMetaCommentDmRefusals: mockResetMetaCommentDmRefusals,
 }));
 
 vi.mock("@/lib/billing/usage", () => ({
@@ -226,6 +235,8 @@ function createMockPostbackJob(
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockRecordMetaCommentDmRefusal.mockReset().mockResolvedValue(0);
+  mockResetMetaCommentDmRefusals.mockReset().mockResolvedValue(undefined);
   mockPrisma.$transaction.mockImplementation(async (fn: (tx: typeof mockPrisma) => unknown) => fn(mockPrisma));
   mockPrisma.dmLog.findMany.mockResolvedValue([]);
   mockPrisma.deliveryEvent.upsert.mockReset().mockImplementation(async (args: { create: Record<string, unknown> }) => ({ id: "event_1", ...args.create }));
@@ -363,7 +374,7 @@ describe("DM Worker — Full Pipeline", () => {
       true
     );
     expect(mockReserveWorkspaceDMSend).toHaveBeenCalledWith("workspace_123");
-    expect(mockReserveDMSlot).toHaveBeenCalledWith("ig_456", 0);
+    expect(mockReserveDMSlot).toHaveBeenCalledWith("ig_456", 0, 0);
     // A successful send keeps its slot; the release path is failure-only.
     expect(mockReleaseDMSlot).not.toHaveBeenCalled();
     expect(mockDecryptToken).toHaveBeenCalledWith("encrypted_token_abc");
@@ -497,8 +508,9 @@ describe("DM Worker — Full Pipeline", () => {
     expect(mockSendPrivateReply).not.toHaveBeenCalled();
   });
 
-  it("should log FAILED, release usage, and re-throw when private reply sending fails", async () => {
+  it("logs failure and rethrows if recording the Meta pause fails", async () => {
     const error = new RateLimitError("API Error");
+    mockRecordMetaCommentDmRefusal.mockRejectedValue(new Error("Redis unavailable"));
     mockSendPrivateReply.mockRejectedValue(error);
 
     const processor = getProcessor();
@@ -520,6 +532,92 @@ describe("DM Worker — Full Pipeline", () => {
         errorMessage: "API Error",
       }),
     });
+  });
+
+  it("defers a confirmed throttle and returns both reservations before requeueing", async () => {
+    mockSendPrivateReply.mockRejectedValueOnce(new RateLimitError("Meta throttled"));
+    mockRecordMetaCommentDmRefusal.mockResolvedValue(900_000);
+    const processor = getProcessor();
+    await processor(createMockJob({ ...mockJobData, requeueAttempt: 3 }));
+
+    expect(mockRecordMetaCommentDmRefusal).toHaveBeenCalledWith("ig_456", { kind: "throttle" });
+    expect(mockReleaseDMSlot).toHaveBeenCalledWith("ig_456");
+    expect(mockReleaseWorkspaceDMReservation).toHaveBeenCalledWith("workspace_123", usagePeriodStart);
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: "PENDING", dmDeliveryUnconfirmed: false, attempts: { decrement: 1 },
+      }),
+    }));
+    expect(mockPrisma.deliveryEvent.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      update: expect.objectContaining({ status: "DEFERRED", error: "Meta throttled" }),
+    }));
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-comment",
+      expect.objectContaining({ requeueAttempt: 3, pauseAttempt: 1 }),
+      expect.objectContaining({
+        jobId: "comment_ig_456_comment_555_pause_1", delay: expect.any(Number),
+      }),
+    );
+  });
+
+  it("holds a queued DM during an existing pause without taking a delivery claim", async () => {
+    mockReserveDMSlot.mockResolvedValue({
+      allowed: false, accountPaused: true, shouldRequeue: true, requeueDelayMs: 125_000,
+    });
+    const processor = getProcessor();
+    await processor(createMockJob({ ...mockJobData, accountConnectionId: "row_1", pauseAttempt: 1 }));
+
+    expect(mockReserveDMSlot).toHaveBeenCalledWith("ig_456", 0, 1);
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockReleaseDMSlot).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ dmDeliveryUnconfirmed: false }),
+      data: expect.objectContaining({ status: "PENDING" }),
+    }));
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-comment",
+      expect.objectContaining({ pauseAttempt: 2 }),
+      { delay: 125_000, jobId: "comment_row_1_comment_555_pause_2", removeOnComplete: true },
+    );
+  });
+
+  it("releases a claimed delivery for a corroborated thread block and avoids the text fallback", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([{
+      ...mockAutomation, trackedLinks: [{ slug: "demo", label: "Link", destinationUrl: "https://example.test" }],
+    }]);
+    mockSendPrivateReplyWithLinkButton.mockRejectedValueOnce(
+      new MetaApiError(100, 2534001, undefined, "Thread refused for button template"),
+    );
+    mockRecordMetaCommentDmRefusal.mockResolvedValue(1_800_000);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockRecordMetaCommentDmRefusal).toHaveBeenCalledWith("ig_456", {
+      kind: "thread", recipientId: "commenter_999",
+    });
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockQueueAdd).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an ambiguous send claimed without scheduling a pause retry", async () => {
+    mockSendPrivateReply.mockRejectedValueOnce(new MetaApiError(1, undefined, undefined, "Unknown outcome"));
+
+    await expect(getProcessor()(createMockJob())).rejects.toThrow("unconfirmed");
+
+    expect(mockRecordMetaCommentDmRefusal).not.toHaveBeenCalled();
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+    expect(mockReleaseDMSlot).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ dmDeliveryUnconfirmed: true }),
+    }));
+  });
+
+  it("accepts a held job after the pause and resets the refusal burst after delivery", async () => {
+    await getProcessor()(createMockJob({ ...mockJobData, pauseAttempt: 2 }));
+
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+    expect(mockResetMetaCommentDmRefusals).toHaveBeenCalledWith("ig_456");
+    expect(mockQueueAdd).not.toHaveBeenCalled();
   });
 
   it("should handle missing access token", async () => {

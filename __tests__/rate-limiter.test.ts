@@ -94,8 +94,9 @@ describe("reserveDMSlot", () => {
 
     expect(mockEval).toHaveBeenCalledWith(
       expect.any(String),
-      1,
+      2,
       "rate:dm:account_123",
+      "rate:dm:pause:account_123",
       RATE_LIMIT_MAX,
       3600
     );
