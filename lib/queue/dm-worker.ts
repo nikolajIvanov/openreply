@@ -39,6 +39,7 @@ import {
   type InstagramContext,
 } from "@/lib/instagram/provider";
 import { resolveRecipientName } from "@/lib/instagram/recipient-name";
+import { confirmedOpeningDelivery } from "./read-fallback";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
 import { reserveDMSlot, releaseDMSlot } from "@/lib/utils/rate-limiter";
 import {
@@ -961,25 +962,37 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     return;
   }
 
-  // Duplicate sends are enabled: every button tap re-sends the reveal
-  // instead of only firing once per person.
-  const dedupeId = `reveal:${userId}`;
+  const legacyRevealId = `reveal:${userId}`;
+  const scopedRevealId = `reveal:${automation.instagramAccountId}:${userId}`;
+  const revealLogs = await prisma.dmLog.findMany({
+    where: {
+      automationId: automation.id,
+      instagramAccountId: automation.instagramAccountId,
+      commentId: { in: [scopedRevealId, legacyRevealId] },
+    },
+    select: { commentId: true, status: true, dmDeliveryUnconfirmed: true, errorMessage: true },
+  });
+  // Keep the existing row for same-account history. A move creates a distinct
+  // row; an old account's delivery outcome and username are kept intact.
+  const dedupeId = revealLogs.find((log) => log.commentId === scopedRevealId)?.commentId ??
+    revealLogs.find((log) => log.commentId === legacyRevealId)?.commentId ?? scopedRevealId;
 
   if (fallback) {
-    const existingReveal = await prisma.dmLog.findUnique({
+    if (!automation.openingDmEnabled || revealLogs.some((log) =>
+      log.status === "SENT" || log.dmDeliveryUnconfirmed || hasLegacyUnconfirmedDelivery(log.errorMessage)
+    )) return;
+
+    // Recheck delayed and pre-upgrade jobs before any send. A read receipt
+    // needs a confirmed opening from this account, campaign and recipient.
+    const opening = await prisma.deliveryEvent.findFirst({
       where: {
-        automationId_commentId: {
-          automationId: automation.id,
-          commentId: dedupeId,
-        },
+        ...confirmedOpeningDelivery(automation.workspaceId, automation.instagramAccountId, userId),
+        automationId: automation.id,
+        ...(job.data.openingDeliveryId ? { id: job.data.openingDeliveryId } : {}),
       },
+      select: { id: true },
     });
-    if (
-      existingReveal?.status === "SENT" ||
-      existingReveal?.dmDeliveryUnconfirmed ||
-      hasLegacyUnconfirmedDelivery(existingReveal?.errorMessage)
-    )
-      return;
+    if (!opening) return;
   }
 
   let accessToken: InstagramContext;

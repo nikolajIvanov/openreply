@@ -20,7 +20,7 @@ const {
 } = vi.hoisted(() => ({
   mockPrisma: {
     $transaction: vi.fn(),
-    deliveryEvent: { upsert: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+    deliveryEvent: { upsert: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
     zernioConnection: { findUnique: vi.fn() },
     postbackDelivery: { create: vi.fn(), delete: vi.fn() },
     automation: {
@@ -233,6 +233,7 @@ beforeEach(() => {
   mockPrisma.dmLog.findMany.mockResolvedValue([]);
   mockPrisma.deliveryEvent.upsert.mockReset().mockImplementation(async (args: { create: Record<string, unknown> }) => ({ id: "event_1", ...args.create }));
   mockPrisma.deliveryEvent.updateMany.mockResolvedValue({ count: 1 });
+  mockPrisma.deliveryEvent.findFirst.mockResolvedValue({ id: "opening-delivered" });
   mockPrisma.postbackDelivery.create.mockReset().mockResolvedValue({});
   mockPrisma.postbackDelivery.delete.mockReset().mockResolvedValue({});
 
@@ -719,6 +720,7 @@ describe("DM Worker — Full Pipeline", () => {
     mockPrisma.automation.findMany.mockResolvedValue([]);
     mockPrisma.automation.findFirst.mockResolvedValue({
       ...mockAutomation,
+      openingDmEnabled: true,
       trackedLinks: [],
     });
 
@@ -732,14 +734,13 @@ describe("DM Worker — Full Pipeline", () => {
       })
     );
 
-    expect(mockPrisma.dmLog.findUnique).toHaveBeenCalledWith({
+    expect(mockPrisma.dmLog.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: {
-        automationId_commentId: {
-          automationId: "auto_789",
-          commentId: "reveal:commenter_999",
-        },
+        automationId: "auto_789",
+        instagramAccountId: "ig_account_row_1",
+        commentId: { in: ["reveal:ig_account_row_1:commenter_999", "reveal:commenter_999"] },
       },
-    });
+    }));
     expect(mockSendDirectMessage).toHaveBeenCalledWith(
       "decrypted_token",
       "ig_456",
@@ -752,12 +753,12 @@ describe("DM Worker — Full Pipeline", () => {
     mockPrisma.automation.findMany.mockResolvedValue([]);
     mockPrisma.automation.findFirst.mockResolvedValue({
       ...mockAutomation,
+      openingDmEnabled: true,
       trackedLinks: [],
     });
-    mockPrisma.dmLog.findUnique.mockResolvedValue({
-      id: "existing_reveal",
-      status: "SENT",
-    });
+    mockPrisma.dmLog.findMany.mockResolvedValue([
+      { commentId: "reveal:commenter_999", status: "SENT" },
+    ]);
 
     const processor = getProcessor();
     await processor(
@@ -777,6 +778,7 @@ describe("DM Worker — Full Pipeline", () => {
     mockPrisma.automation.findMany.mockResolvedValue([]);
     mockPrisma.automation.findFirst.mockResolvedValue({
       ...mockAutomation,
+      openingDmEnabled: true,
       requireFollow: true,
       trackedLinks: [],
     });
@@ -802,6 +804,7 @@ describe("DM Worker — Full Pipeline", () => {
     mockPrisma.automation.findMany.mockResolvedValue([]);
     mockPrisma.automation.findFirst.mockResolvedValue({
       ...mockAutomation,
+      openingDmEnabled: true,
       requireFollow: true,
       trackedLinks: [],
     });
@@ -827,6 +830,7 @@ describe("DM Worker — Full Pipeline", () => {
     mockPrisma.automation.findMany.mockResolvedValue([]);
     mockPrisma.automation.findFirst.mockResolvedValue({
       ...mockAutomation,
+      openingDmEnabled: true,
       requireFollow: true,
       trackedLinks: [],
     });
@@ -854,6 +858,7 @@ describe("DM Worker — Full Pipeline", () => {
     mockPrisma.automation.findMany.mockResolvedValue([]);
     mockPrisma.automation.findFirst.mockResolvedValue({
       ...mockAutomation,
+      openingDmEnabled: true,
       trackedLinks: [],
     });
     mockSendDirectMessage.mockRejectedValue(
@@ -882,6 +887,7 @@ describe("DM Worker — Full Pipeline", () => {
     mockPrisma.automation.findMany.mockResolvedValue([]);
     mockPrisma.automation.findFirst.mockResolvedValue({
       ...mockAutomation,
+      openingDmEnabled: true,
       trackedLinks: [],
     });
     mockSendDirectMessage.mockRejectedValue(new Error("boom"));
@@ -1360,19 +1366,57 @@ describe("postback recipient name", () => {
     expect(mockPrisma.dmLog.updateMany).toHaveBeenCalledWith({
       where: {
         automationId: "auto_789", instagramAccountId: "ig_account_row_1",
-        commentId: "reveal:commenter_999", OR: [{ commenterName: null }, { commenterName: "" }],
+        commentId: "reveal:ig_account_row_1:commenter_999", OR: [{ commenterName: null }, { commenterName: "" }],
       },
       data: { commenterName: "first_button_tap" },
     });
   });
 
   it("keeps read-receipt fallback cache-only", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue({ ...mockAutomation, openingDmEnabled: true });
     mockPrisma.dmLog.findFirst.mockResolvedValue(null);
     await getProcessor()(createMockPostbackJob({
       instagramAccountId: "ig_456", userId: "commenter_999", payload: "reveal:auto_789", fallback: true,
     }));
     expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
     expect(mockGetUserUsername).not.toHaveBeenCalled();
+  });
+});
+
+describe("read fallback opening proof", () => {
+  beforeEach(() => {
+    mockPrisma.automation.findFirst.mockResolvedValue({ ...mockAutomation, openingDmEnabled: true });
+  });
+
+  it("rejects a stale or unconfirmed opening, even for an already queued job", async () => {
+    mockPrisma.deliveryEvent.findFirst.mockResolvedValue(null);
+    await getProcessor()(createMockPostbackJob({
+      instagramAccountId: "ig_456", accountConnectionId: "ig_account_row_1",
+      userId: "commenter_999", payload: "reveal:auto_789", fallback: true,
+      openingDeliveryId: "opening-from-previous-account",
+    }));
+    expect(mockPrisma.deliveryEvent.findFirst).toHaveBeenCalledWith({
+      where: {
+        id: "opening-from-previous-account", workspaceId: "workspace_123",
+        instagramAccountId: "ig_account_row_1", automationId: "auto_789",
+        recipientId: "commenter_999", stage: "OPENING_DM", status: "SENT",
+        sentAt: { not: null },
+      },
+      select: { id: true },
+    });
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
+  });
+
+  it("keeps a legacy reveal row when its account matches the current campaign", async () => {
+    mockPrisma.dmLog.findMany.mockResolvedValue([
+      { commentId: "reveal:commenter_999", status: "SENT" },
+    ]);
+    await getProcessor()(createMockPostbackJob());
+    expect(mockPrisma.dmLog.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      where: { automationId_commentId: { automationId: "auto_789", commentId: "reveal:commenter_999" } },
+      create: expect.objectContaining({ instagramAccountId: "ig_account_row_1" }),
+    }));
   });
 });
 

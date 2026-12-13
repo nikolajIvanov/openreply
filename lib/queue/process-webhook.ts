@@ -2,6 +2,7 @@ import { prisma } from '@/lib/db/client';
 import { getDMQueue, MESSAGE_JOB_NAME, POSTBACK_JOB_NAME } from '@/lib/queue/client';
 import { parseCommentEvents, parseMessageEvents, parsePostbackEvents, parseReadEvents } from '@/lib/meta/webhook';
 import { Prisma, type InstagramProvider } from '@/app/generated/prisma/client';
+import { confirmedOpeningDelivery } from './read-fallback';
 
 const OPENING_DM_READ_FALLBACK_DELAY_MS = 5 * 60 * 1000;
 type InstagramPayload = Parameters<typeof parseCommentEvents>[0];
@@ -138,45 +139,39 @@ export async function processInstagramWebhook({ payload: incoming, provider, wor
     );
 
     for (const event of readEvents) {
-      const openingLogs = await prisma.dmLog.findMany({
+      const account = accountMap.get(event.instagramAccountId);
+      if (!account) continue;
+
+      const openings = await prisma.deliveryEvent.findMany({
         where: {
-          commenterId: event.userId,
-          status: "SENT",
+          ...confirmedOpeningDelivery(account.workspaceId, account.id, event.userId),
           automation: {
+            workspaceId: account.workspaceId,
+            instagramAccountId: account.id,
             isActive: true,
+            lifecycle: "ACTIVE",
             openingDmEnabled: true,
-            instagramAccount: {
-              instagramId: event.instagramAccountId,
-            },
           },
         },
-        select: {
-          automation: {
-            select: {
-              id: true,
-            },
-          },
-        },
+        orderBy: [{ sentAt: "desc" }, { id: "desc" }],
+        distinct: ["automationId"],
+        select: { id: true, automationId: true },
       });
 
-      const scheduledAutomationIds = new Set<string>();
-      for (const log of openingLogs) {
-        const automation = log.automation;
-        if (scheduledAutomationIds.has(automation.id)) continue;
-        scheduledAutomationIds.add(automation.id);
-
+      for (const opening of openings) {
         await queue.add(
           POSTBACK_JOB_NAME,
           {
             instagramAccountId: event.instagramAccountId,
-          accountConnectionId: accountMap.get(event.instagramAccountId)?.id,
+            accountConnectionId: account.id,
             userId: event.userId,
-            payload: `reveal:${automation.id}`,
+            payload: `reveal:${opening.automationId}`,
             fallback: true,
+            openingDeliveryId: opening.id,
           },
           {
             delay: OPENING_DM_READ_FALLBACK_DELAY_MS,
-            jobId: `read_fallback_${event.instagramAccountId}_${event.userId}_${automation.id}`,
+            jobId: `read_fallback_${event.instagramAccountId}_${event.userId}_${opening.automationId}`,
           }
         );
       }
