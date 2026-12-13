@@ -409,16 +409,17 @@ describe("parseMessageEvents", () => {
     ).toHaveLength(0);
   });
 
-  it("should ignore attachment-only messages with no text", () => {
+  it("retains attachment-only messages as inbound activity", () => {
     const payload = messagingPayload([
       {
         sender: { id: "user_999" },
         recipient: { id: "ig_456" },
-        message: { mid: "mid_abc", attachments: [{ type: "image" }] },
+        message: { mid: "mid_abc", attachments: [{ type: "audio" }] },
       },
     ]);
-
-    expect(parseMessageEvents(payload)).toHaveLength(0);
+    expect(parseMessageEvents(payload)).toEqual([
+      { instagramAccountId: "ig_456", messageId: "mid_abc", messageText: "", senderId: "user_999" },
+    ]);
   });
 
   it("should ignore messages the account sent to itself", () => {

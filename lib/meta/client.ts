@@ -22,22 +22,22 @@ export class MetaApiError extends Error {
 }
 
 export class TokenExpiredError extends MetaApiError {
-  constructor(message: string, fbTraceId?: string) {
-    super(190, undefined, fbTraceId, message);
+  constructor(message: string, fbTraceId?: string, subcode?: number) {
+    super(190, subcode, fbTraceId, message);
     this.name = "TokenExpiredError";
   }
 }
 
 export class RateLimitError extends MetaApiError {
-  constructor(message: string, fbTraceId?: string) {
-    super(368, undefined, fbTraceId, message);
+  constructor(message: string, fbTraceId?: string, subcode?: number, code = 368) {
+    super(code, subcode, fbTraceId, message);
     this.name = "RateLimitError";
   }
 }
 
 export class PermissionError extends MetaApiError {
-  constructor(message: string, fbTraceId?: string) {
-    super(100, undefined, fbTraceId, message);
+  constructor(message: string, fbTraceId?: string, subcode?: number, code = 100) {
+    super(code, subcode, fbTraceId, message);
     this.name = "PermissionError";
   }
 }
@@ -128,15 +128,17 @@ async function handleResponse<T>(response: Response): Promise<T> {
 
     switch (code) {
       case 190:
-        throw new TokenExpiredError(message, traceId);
+        throw new TokenExpiredError(message, traceId, subcode);
       case 368:
       case 4:
       case 17:
-        throw new RateLimitError(message, traceId);
+      case 613:
+      case 80002:
+        throw new RateLimitError(message, traceId, subcode, code);
       case 10:
       case 100:
       case 200:
-        throw new PermissionError(message, traceId);
+        throw new PermissionError(message, traceId, subcode, code);
       default:
         throw new MetaApiError(code, subcode, traceId, message);
     }
@@ -279,6 +281,27 @@ export async function getUserFollowStatus(
     return typeof data?.is_user_follow_business === "boolean"
       ? data.is_user_follow_business
       : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read the handle for an Instagram-scoped recipient ID. Personalization is
+ * optional, so a denied, unavailable or slow response falls back to no name.
+ */
+export async function getUserUsername(accessToken: string, recipientId: string): Promise<string | null> {
+  const url = new URL(`${instagramGraphBase()}/${encodeURIComponent(recipientId)}`);
+  url.searchParams.set("fields", "username");
+
+  try {
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(3_000),
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return typeof data?.username === "string" ? data.username.trim() || null : null;
   } catch {
     return null;
   }

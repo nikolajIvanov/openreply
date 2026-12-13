@@ -78,6 +78,7 @@ const createAutomationSchema = z
 
 const updateAutomationSchema = z.object({
   name: z.string().min(1).max(100).optional(),
+  instagramAccountId: z.string().min(1).optional(),
   goal: z.string().min(1).max(120).optional().nullable(),
   postId: z.string().min(1).optional().nullable(),
   postUrl: httpUrl.optional().nullable(),
@@ -534,20 +535,41 @@ export async function PATCH(request: NextRequest) {
   // for this one before it reads the links.
   try {
   const updated = await prisma.$transaction(async (tx) => {
-    // Lock the account before re-reading the campaign: concurrent activation
-    // and edits cannot bypass the one-armed-reel rule or validate stale data.
-    await assertNextReelAvailable(tx, existing.instagramAccountId, false);
+    const targetAccountId = automationData.instagramAccountId ?? existing.instagramAccountId;
+    // Serialize next-reel changes on both accounts. A common order prevents
+    // opposing moves from taking the same two locks in reverse order.
+    const accountIds = [...new Set([existing.instagramAccountId, targetAccountId])].sort();
+    for (const accountId of accountIds) {
+      await assertNextReelAvailable(tx, accountId, false);
+    }
     const current = await tx.automation.findFirst({ where: { id: automationId, workspaceId } });
     if (!current) throw new CampaignMutationError("Campaign not found", 404);
+    if (current.instagramAccountId !== existing.instagramAccountId) {
+      throw new CampaignMutationError("Campaign account changed. Reload the campaign and try again.");
+    }
+
+    const accountChanged = targetAccountId !== current.instagramAccountId;
+    if (accountChanged) {
+      const account = await tx.instagramAccount.findFirst({
+        where: { id: targetAccountId, workspaceId },
+        select: { id: true },
+      });
+      if (!account) throw new CampaignMutationError("Instagram account not found", 404);
+      // The old post belongs to the source account. Partial saves must
+      // explicitly supply a post for the destination account.
+      automationData.postId ??= null;
+      automationData.postUrl = automationData.postId ? automationData.postUrl ?? null : null;
+    }
+
     const lifecycle = resolveLifecycle(automationData, current);
     const final = { ...current, ...automationData, lifecycle, isActive: lifecycle === "ACTIVE" };
     if (lifecycle === "ACTIVE") {
       const errors = campaignActivationErrors(final);
       if (errors.length) throw new CampaignMutationError(errors.join(" "), 400);
     }
-    await assertNextReelAvailable(tx, current.instagramAccountId, final.isActive && final.pendingNextReel, current.id);
+    await assertNextReelAvailable(tx, targetAccountId, final.isActive && final.pendingNextReel, current.id);
     const armedAt = final.isActive && final.pendingNextReel
-      ? (current.isActive && current.lifecycle === "ACTIVE" && current.pendingNextReel ? current.armedAt ?? new Date() : new Date()) : null;
+      ? (!accountChanged && current.isActive && current.lifecycle === "ACTIVE" && current.pendingNextReel ? current.armedAt ?? new Date() : new Date()) : null;
     const campaign = await tx.automation.update({
       where: { id: automationId },
       data: { ...automationData, lifecycle, isActive: final.isActive, armedAt, version: { increment: 1 } },

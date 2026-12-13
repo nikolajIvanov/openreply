@@ -1,10 +1,15 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
-  prisma: { automation: { findFirst: vi.fn() }, deliveryEvent: {
+  prisma: { $transaction: vi.fn(), lead: { findFirst: vi.fn() }, automation: { findFirst: vi.fn() }, deliveryEvent: {
     upsert: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn(),
-  } }, send: vi.fn(), queue: vi.fn(), context: vi.fn(),
+  } }, send: vi.fn(), queue: vi.fn(), context: vi.fn(), lockLeadActivity: vi.fn(), recordLeadOutbound: vi.fn(),
 }));
 vi.mock("@/lib/db/client", () => ({ prisma: mocks.prisma }));
+vi.mock("@/lib/leads/record", () => ({
+  lockLeadActivity: mocks.lockLeadActivity,
+  recordLeadOutbound: mocks.recordLeadOutbound,
+  MESSAGING_WINDOW_MS: 86_400_000,
+}));
 vi.mock("@/lib/instagram/provider", () => ({
   createInstagramContext: mocks.context, hasInstagramCredentials: () => true, sendDirectMessage: mocks.send,
 }));
@@ -24,6 +29,8 @@ let stored: Record<string, unknown>;
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(now); vi.resetAllMocks();
   stored = {};
+  mocks.prisma.$transaction.mockImplementation((fn: (tx: typeof mocks.prisma) => unknown) => fn(mocks.prisma));
+  mocks.prisma.lead.findFirst.mockResolvedValue(null);
   mocks.prisma.automation.findFirst.mockResolvedValue(campaign);
   mocks.context.mockResolvedValue({ provider: "META" });
   mocks.prisma.deliveryEvent.upsert.mockImplementation(async ({ create }: { create: Record<string, unknown> }) => {
@@ -50,6 +57,32 @@ describe("durable immutable follow-up delivery", () => {
     expect(stored).toMatchObject({ status: "SENT", campaignVersion: 4 });
     expect(JSON.stringify(stored)).not.toContain("secret");
   });
+  it("skips a replied-to snapshot without attempting delivery", async () => {
+    await prepare();
+    mocks.prisma.lead.findFirst.mockResolvedValue({ id: "reply" });
+    await deliverFollowUp(data, "job");
+    expect(mocks.prisma.lead.findFirst).toHaveBeenCalledWith({
+      where: {
+        workspaceId: "workspace", instagramAccountId: "connection", igsid: "recipient",
+        lastRepliedAt: { gt: now },
+      },
+      select: { id: true },
+    });
+    expect(stored).toMatchObject({ status: "SKIPPED", error: "Recipient replied after the triggering interaction" });
+    expect(mocks.lockLeadActivity).toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(mocks.recordLeadOutbound).not.toHaveBeenCalled();
+  });
+
+  it("marks the lead's last follow-up timestamp only after confirmation", async () => {
+    await prepare();
+    await deliverFollowUp(data, "job");
+    expect(mocks.recordLeadOutbound).toHaveBeenCalledWith({
+      workspaceId: "workspace", instagramAccountId: "connection", igsid: "recipient",
+      automationId: "campaign", followUp: true,
+    }, expect.any(Date));
+  });
+
   it("only one parallel worker can claim the same scheduled message", async () => {
     await prepare();
     await Promise.all([deliverFollowUp(data, "one"), deliverFollowUp(data, "two")]);

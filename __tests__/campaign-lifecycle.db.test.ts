@@ -48,7 +48,8 @@ describe.skipIf(!DATABASE_URL)("campaign lifecycle on real PostgreSQL", () => {
       INSERT INTO "User" ("id", "email", "updatedAt") VALUES ('owner','owner@example.test',now()),('other','other@example.test',now());
       INSERT INTO "Workspace" ("id","name","ownerId","updatedAt") VALUES ('ws','Test','owner',now()),('otherws','Other','other',now());
       INSERT INTO "InstagramAccount" ("id","workspaceId","instagramId","username","accessToken","updatedAt") VALUES
-        ('account','ws','ig-test','test','dummy',now()),('legacy-account','ws','ig-legacy','legacy','dummy',now()),('otheraccount','otherws','ig-other','other','dummy',now());
+        ('account','ws','ig-test','test','dummy',now()),('legacy-account','ws','ig-legacy','legacy','dummy',now()),
+        ('switch-target','ws','ig-switch-target','switch-target','dummy',now()),('otheraccount','otherws','ig-other','other','dummy',now());
       INSERT INTO "Automation" ("id","workspaceId","instagramAccountId","name","keywords","dmMessage","isActive","pendingNextReel","createdAt","updatedAt") VALUES
         ('legacy-active','ws','legacy-account','Active','{link}','text',true,true,'2026-01-01',now()),
         ('legacy-overlap','ws','legacy-account','Also active','{link}','text',true,true,'2026-02-01',now()),
@@ -61,6 +62,66 @@ describe.skipIf(!DATABASE_URL)("campaign lifecycle on real PostgreSQL", () => {
   afterAll(async () => {
     await state.db?.$disconnect();
     if (sql) { await sql.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`); await sql.end(); }
+  });
+
+  it("moves a draft to another account, clears the stale post, and records the new revision", async () => {
+    const { payload } = await create({
+      ...complete, lifecycle: "DRAFT", matchAnyPost: false,
+      postId: "old-post", postUrl: "https://example.test/old-post",
+    });
+    const id = payload.data.id;
+    const response = await PATCH(request("PATCH", { instagramAccountId: "switch-target" }, id));
+    expect(response.status).toBe(200);
+    expect((await response.json()).data).toMatchObject({
+      instagramAccountId: "switch-target", postId: null, postUrl: null, lifecycle: "DRAFT", version: 2,
+    });
+    const revision = await state.db.campaignRevision.findFirstOrThrow({
+      where: { automationId: id, snapshot: { path: ["version"], equals: 2 } },
+    });
+    expect(revision.snapshot).toMatchObject({ instagramAccountId: "switch-target", postId: null });
+  });
+
+  it.each(["otheraccount", "missing-account"])("rejects account %s without changing the campaign", async (instagramAccountId) => {
+    const { payload } = await create(complete);
+    const id = payload.data.id;
+    const response = await PATCH(request("PATCH", { instagramAccountId, name: "Changed name" }, id));
+    expect(response.status).toBe(404);
+    expect(await state.db.automation.findUniqueOrThrow({ where: { id } })).toMatchObject({
+      instagramAccountId: "account", name: complete.name, version: 1,
+    });
+    expect(await state.db.campaignRevision.count({ where: { automationId: id } })).toBe(1);
+  });
+
+  it("validates the new post and retains an explicitly chosen post on a move", async () => {
+    const { payload } = await create({
+      ...complete, matchAnyPost: false, postId: "old-post", postUrl: "https://example.test/old-post",
+    });
+    const id = payload.data.id;
+    expect((await PATCH(request("PATCH", { instagramAccountId: "switch-target" }, id))).status).toBe(400);
+    const response = await PATCH(request("PATCH", {
+      instagramAccountId: "switch-target", postId: "new-post", postUrl: "https://example.test/new-post",
+    }, id));
+    expect(response.status).toBe(200);
+    expect((await response.json()).data).toMatchObject({
+      instagramAccountId: "switch-target", postId: "new-post", postUrl: "https://example.test/new-post",
+    });
+  });
+
+  it("allows only one concurrent move to arm the next reel on the destination", async () => {
+    const destination = await state.db.instagramAccount.create({
+      data: { workspaceId: "ws", instagramId: "ig-destination", username: "destination", accessToken: "dummy" },
+    });
+    const waiting = { ...complete, lifecycle: "DRAFT", matchAnyPost: false, pendingNextReel: true };
+    const first = await create(waiting);
+    const second = await create(waiting);
+    const move = (id: string) => PATCH(request("PATCH", {
+      lifecycle: "ACTIVE", instagramAccountId: destination.id,
+    }, id));
+    const results = await Promise.all([move(first.payload.data.id), move(second.payload.data.id)]);
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+    expect(await state.db.automation.count({
+      where: { instagramAccountId: destination.id, pendingNextReel: true, isActive: true },
+    })).toBe(1);
   });
 
   it("preserves active/paused state and legacy overlaps without guessing", async () => {

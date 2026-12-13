@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Prisma } from "@/app/generated/prisma/client";
 import { prisma } from "@/lib/db/client";
+import { lockLeadActivity, MESSAGING_WINDOW_MS, recordLeadOutbound } from "@/lib/leads/record";
 import { campaignCanSend } from "@/lib/campaigns/selection";
 import { classifySendError, isConfirmedSendRejection } from "@/lib/instagram/delivery-errors";
 import { createInstagramContext, hasInstagramCredentials, sendDirectMessage } from "@/lib/instagram/provider";
@@ -24,7 +25,7 @@ export async function scheduleFollowUp(campaign: FollowUpCampaign, input: {
   const anchor = input.interactionAt?.getTime();
   const validAnchor = anchor !== undefined && Number.isFinite(anchor) && anchor <= Date.now();
   const scheduledAt = new Date((validAnchor ? anchor : Date.now()) + Math.max(0, campaign.followUpDelayMinutes) * 60_000);
-  const expiresAt = new Date((validAnchor ? anchor : 0) + 24 * 60 * 60_000);
+  const expiresAt = new Date((validAnchor ? anchor : 0) + MESSAGING_WINDOW_MS);
   const event = await (transaction ?? prisma).deliveryEvent.upsert({
     where: { operationKey }, update: { operationKey },
     create: {
@@ -96,15 +97,47 @@ export async function deliverFollowUp(data: ProcessFollowUpJob, jobId: string) {
   let context;
   try { context = await createInstagramContext(automation.instagramAccount, `followup:${event.id}`); }
   catch { await skip("Could not decrypt Instagram credentials"); return; }
-  const claim = await prisma.deliveryEvent.updateMany({
-    where: { id: event.id, status: "PENDING", automation: { isActive: true, lifecycle: "ACTIVE", followUpEnabled: true } },
-    data: { status: "CLAIMED", claimedAt: new Date(), attempts: { increment: 1 } },
+  const claimed = await prisma.$transaction(async (tx) => {
+    const { workspaceId, instagramAccountId } = automation;
+    await lockLeadActivity(tx, instagramAccountId, data.userId);
+    // Compare against the original interaction from the existing snapshot.
+    const lead = await tx.lead.findFirst({
+      where: {
+        workspaceId, instagramAccountId, igsid: data.userId,
+        lastRepliedAt: { gt: new Date(expiry - MESSAGING_WINDOW_MS) },
+      },
+      select: { id: true },
+    });
+    const skipReason = lead ? "Recipient replied after the triggering interaction"
+      : Date.now() >= expiry ? "Known messaging window expired" : null;
+    if (skipReason) {
+      await tx.deliveryEvent.updateMany({
+        where: { id: event.id, status: "PENDING" },
+        data: { status: "SKIPPED", error: skipReason },
+      });
+      return false;
+    }
+    const claim = await tx.deliveryEvent.updateMany({
+      where: { id: event.id, status: "PENDING", automation: {
+        isActive: true, lifecycle: "ACTIVE", followUpEnabled: true, instagramAccountId,
+      } },
+      data: { status: "CLAIMED", claimedAt: new Date(), attempts: { increment: 1 } },
+    });
+    return claim.count === 1;
   });
-  if (claim.count !== 1) return;
+  if (!claimed) return;
   // A crash after claim stays CLAIMED (potentially delivered), never resent.
   try {
     await sendDirectMessage({ context, instagramAccountId: snapshot!.instagramId!, userId: event.recipientId!, message: event.message });
-    await prisma.deliveryEvent.update({ where: { id: event.id }, data: { status: "SENT", sentAt: new Date(), error: null } });
+    const sentAt = new Date();
+    await prisma.deliveryEvent.update({ where: { id: event.id }, data: { status: "SENT", sentAt, error: null } });
+    await recordLeadOutbound({
+      workspaceId: automation.workspaceId,
+      instagramAccountId: automation.instagramAccountId,
+      automationId: automation.id,
+      igsid: data.userId,
+      followUp: true,
+    }, sentAt);
   } catch (originalError) {
     const error = classifySendError(originalError);
     await prisma.deliveryEvent.update({ where: { id: event.id }, data: {

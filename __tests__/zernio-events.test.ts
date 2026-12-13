@@ -37,6 +37,23 @@ describe('Zernio event boundary', () => {
     const read = normalizeZernioEvent({ account, payload: { ...envelope, event: 'message.read', conversation: { participantId: 'person1' }, statusAt: '2026-09-08T00:00:00Z' } });
     expect(parseReadEvents(read!)[0]).toEqual({ instagramAccountId: 'ig1', userId: 'person1', watermark: 1788825600000 });
   });
+  it('preserves the provider timestamp for attachment-only replies', () => {
+    const sentAt = '2026-09-08T00:00:00.000Z';
+    const result = normalizeZernioEvent({
+      account,
+      payload: {
+        ...envelope,
+        event: 'message.received',
+        message: {
+          platformMessageId: 'voice', direction: 'incoming', text: null,
+          attachments: [{ type: 'audio' }], sender: { id: 'person1' }, sentAt,
+        },
+      },
+    });
+    expect(parseMessageEvents(result!)).toEqual([
+      { instagramAccountId: 'ig1', messageId: 'voice', messageText: '', senderId: 'person1', interactionAt: sentAt },
+    ]);
+  });
   it('rejects malformed and unrelated events', () => {
     for (const payload of [null, {}, { ...envelope, event: 'post.published' }, { ...envelope, event: 'message.received', message: {} }]) {
       expect(normalizeZernioEvent({ payload, account })).toBeNull();
