@@ -1,0 +1,1 @@
+ALTER TABLE "ServiceKey" ALTER COLUMN "expiresAt" DROP NOT NULL;

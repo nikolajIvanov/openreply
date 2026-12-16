@@ -17,11 +17,12 @@ export async function POST(request: Request) {
     const context = await getCurrentWorkspaceContext();
     if (!context || !canManageWorkspace(context.role)) throw new ApiError("Admin role required", 403);
     const input = z.object({ name: z.string().trim().min(1).max(100), scopes: z.array(z.enum(SERVICE_SCOPES)).min(1).max(4),
-      days: z.number().int().min(1).max(90).default(30) }).safeParse(await readJson(request));
+      days: z.number().int().min(1).max(90).nullable().default(30) }).safeParse(await readJson(request));
     if (!input.success) throw new ApiError("Invalid key configuration");
+    const expiresAt = input.data.days === null ? null : new Date(Date.now() + input.data.days * 86400000);
     const token = newServiceToken();
     const key = await prisma.serviceKey.create({ data: { name: input.data.name, scopes: [...new Set(input.data.scopes)],
-      workspaceId: context.workspaceId, tokenHash: hashServiceToken(token), expiresAt: new Date(Date.now() + input.data.days * 86400000) }, select: safeFields });
+      workspaceId: context.workspaceId, tokenHash: hashServiceToken(token), expiresAt }, select: safeFields });
     return Response.json({ key, token }, { status: 201, headers: { "Cache-Control": "no-store" } });
   } catch (error) { return apiError(error); }
 }

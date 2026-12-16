@@ -254,7 +254,7 @@ model ServiceKey {
   name        String
   tokenHash   String @unique
   scopes      String[]
-  expiresAt   DateTime
+  expiresAt   DateTime?
   revokedAt   DateTime?
   createdAt   DateTime @default(now())
   lastUsedAt  DateTime?
