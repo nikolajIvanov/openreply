@@ -33,7 +33,7 @@ export async function authenticateService(request: Request): Promise<ServiceCont
   const token = request.headers.get("authorization")?.match(/^Bearer (orp_[A-Za-z0-9_-]{43})$/)?.[1];
   if (!token) throw new ApiError("Bearer service key required", 401);
   const key = await prisma.serviceKey.findUnique({ where: { tokenHash: hashServiceToken(token) } });
-  if (!key || key.revokedAt || key.expiresAt <= new Date()) throw new ApiError("Invalid or expired service key", 401);
+  if (!key || key.revokedAt || (key.expiresAt !== null && key.expiresAt <= new Date())) throw new ApiError("Invalid or expired service key", 401);
   // Fail closed: a Redis outage must not turn the public integration into an unlimited endpoint.
   let count: number;
   try {

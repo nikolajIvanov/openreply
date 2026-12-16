@@ -39,9 +39,28 @@ async function main() {
     assert.ok(pageHtml.includes("update_draft")); assert.ok(pageHtml.includes("expectedVersion"));
     for (const days of [30, 60, 90]) assert.ok(pageHtml.includes(`value="${days}"`));
     assert.match(pageHtml, /<option[^>]*value="30"[^>]*selected=""/);
+    assert.match(pageHtml, /<option[^>]*value="unlimited"[^>]*>Unbegrenzt<\/option>/);
+    const defaultKeyStarted = Date.now();
     const keyResponse = await session("/api/integrations/keys", { name: "local acceptance", scopes: ["campaigns:read", "drafts:write", "events:read", "conversions:write"] });
     assert.equal(keyResponse.status, 201, await keyResponse.clone().text());
     const { token, key } = await keyResponse.json();
+    const defaultExpiry = new Date(key.expiresAt).getTime();
+    assert.ok(defaultExpiry >= defaultKeyStarted + 30 * 86400000 && defaultExpiry <= Date.now() + 30 * 86400000);
+
+    const unlimitedResponse = await session("/api/integrations/keys", {
+      name: "unlimited acceptance", scopes: ["campaigns:read"], days: null,
+    });
+    assert.equal(unlimitedResponse.status, 201);
+    const unlimited = await unlimitedResponse.json();
+    assert.equal(unlimited.key.expiresAt, null);
+    const unlimitedHeaders = { Authorization: `Bearer ${unlimited.token}` };
+    assert.equal((await fetch(base + "/api/v1/campaigns", { headers: unlimitedHeaders })).status, 200);
+    const revokeUnlimited = await fetch(base + "/api/integrations/keys?id=" + unlimited.key.id, {
+      method: "DELETE", headers: { Cookie: first.cookie, Origin: base },
+    });
+    assert.equal(revokeUnlimited.status, 200);
+    assert.equal((await fetch(base + "/api/v1/campaigns", { headers: unlimitedHeaders })).status, 401);
+
     const originalKey = await db.serviceKey.findUniqueOrThrow({ where: { id: key.id } });
     for (const days of [30, 60, 90]) {
       const started = Date.now();
@@ -127,7 +146,7 @@ async function main() {
     await db.serviceKey.update({ where: { id: key.id }, data: { revokedAt: new Date() } });
     assert.equal((await fetch(base + "/api/v1/campaigns", { headers })).status, 401);
     assert.equal((await patch({ id: stored.id, expectedVersion: 3, changes: { name: "Revoked" } })).status, 401);
-    console.log("PASS: actual HTTP sessions/scopes/workspace isolation, 30/60/90-day keys and unchanged existing keys, bounded JSON, concurrent draft dedupe, safe API/MCP details, version-guarded REST/MCP draft updates and history, conversions, official MCP initialize/list/call, key revocation; no Meta send.");
+    console.log("PASS: actual HTTP sessions/scopes/workspace isolation, 30/60/90-day and revocable unlimited keys, unchanged existing keys, bounded JSON, concurrent draft dedupe, safe API/MCP details, version-guarded REST/MCP draft updates and history, conversions, official MCP initialize/list/call, key revocation; no Meta send.");
   } finally {
     await client?.close();
     // Only exact user IDs created by this run in the guarded disposable DB.
